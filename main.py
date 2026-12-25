@@ -2,79 +2,130 @@
 import os
 import time
 import threading
+import logging
 import requests
+
 from decimal import Decimal, InvalidOperation
 from datetime import datetime
 from flask import Flask
 
-# إعدادات النظام
+# ==============================
+# XRU7 GOLD BOT
+# ==============================
+
+logging.basicConfig(level=logging.INFO)
+
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GOLD_API_KEY = os.getenv("GOLDPRICE_API_KEY")
 
+GOLD_URL = "https://api.goldprice.dev/v1/prices"
+
+CACHE_SECONDS = 60
+
 app = Flask(__name__)
 
-GOLD_URL = "https://api.goldprice.dev/v1/spot/XAU-USD-SPOT"
-
-# تخزين مؤقت لتقليل استهلاك طلبات API
 price_cache = {
     "data": None,
     "time": 0
 }
 
-CACHE_SECONDS = 60
+session = requests.Session()
 
+
+# ==============================
+# الصفحة الرئيسية
+# ==============================
 
 @app.route("/")
 def home():
     return "XRU7 GOLD BOT is running!"
 
 
+@app.route("/health")
+def health():
+    return {
+        "status": "running",
+        "mode": "educational"
+    }
+
+
+# ==============================
+# جلب سعر الذهب
+# ==============================
+
 def get_gold_price():
-    """جلب سعر الذهب من GoldPrice."""
 
     if not GOLD_API_KEY:
-        raise Exception("مفتاح GOLDPRICE_API_KEY غير موجود في Render.")
+        raise Exception("GOLDPRICE_API_KEY missing")
 
-    # استخدام آخر نتيجة ناجحة لمدة 60 ثانية
     if (
         price_cache["data"] is not None
         and time.time() - price_cache["time"] < CACHE_SECONDS
     ):
         return price_cache["data"]
 
-    response = requests.get(
+    response = session.get(
         GOLD_URL,
+        params={"symbol": "XAU-USD-SPOT"},
         headers={
-            "Authorization": f"Bearer {GOLD_API_KEY}"
+            "Authorization": f"Bearer {GOLD_API_KEY}",
+            "Accept": "application/json"
         },
-        timeout=15
+        timeout=20
     )
 
     if response.status_code == 401:
-        raise Exception("مفتاح API غير صالح.")
+        raise Exception("API key unauthorized")
+
+    if response.status_code == 403:
+        raise Exception("API access forbidden")
 
     if response.status_code == 429:
-        raise Exception("تم بلوغ حد الطلبات. حاول لاحقًا.")
+        raise Exception("API rate limit reached")
 
     response.raise_for_status()
 
     data = response.json()
 
-    # التحقق من البيانات الأساسية
-    if "price" not in data or "computed_at" not in data:
-        raise Exception("استجابة API غير مكتملة.")
+    # قراءة بيانات الذهب
+    symbols = data.get("symbols", [])
 
-    price = Decimal(str(data["price"]))
+    if not symbols:
+        raise Exception("No symbols in API response")
 
-    if price <= 0:
-        raise Exception("السعر المستلم غير صالح.")
+    gold = next(
+        (
+            item for item in symbols
+            if item.get("symbol") == "XAU-USD-SPOT"
+        ),
+        symbols[0]
+    )
+
+    if "price" not in gold:
+        raise Exception("Price field missing")
+
+    try:
+        price = Decimal(str(gold["price"]))
+    except (InvalidOperation, TypeError):
+        raise Exception("Invalid price value")
+
+    if not price.is_finite() or price <= 0:
+        raise Exception("Invalid gold price")
 
     result = {
         "price": price,
-        "computed_at": data["computed_at"],
-        "is_stale": bool(data.get("is_stale", False)),
-        "symbol": data.get("symbol", "XAU"),
-        "currency": data.get("quote_currency", "USD")
+        "computed_at": gold.get(
+            "computed_at",
+            data.get("computed_at", "غير متوفر")
+        ),
+        "is_stale": gold.get("is_stale", data.get("is_stale", False)),
+        "symbol": gold.get("symbol", "XAU-USD-SPOT"),
+        "currency": gold.get("quote_currency", "USD"),
+        "unit": gold.get("unit", "Troy Ounce"),
+        "delayed_minutes": gold.get(
+            "delayed_minutes",
+            data.get("delayed_minutes", 15)
+        )
     }
 
     price_cache["data"] = result
@@ -83,93 +134,140 @@ def get_gold_price():
     return result
 
 
+# ==============================
+# تنسيق السعر
+# ==============================
+
 def format_price():
-    """تنسيق رسالة السعر."""
 
     data = get_gold_price()
 
+    timestamp = data["computed_at"]
+
     try:
         date_value = datetime.fromisoformat(
-            data["computed_at"].replace("Z", "+00:00")
+            timestamp.replace("Z", "+00:00")
         )
-        formatted_date = date_value.strftime("%Y-%m-%d %H:%M UTC")
-    except ValueError:
-        formatted_date = data["computed_at"]
 
-    if data["is_stale"]:
-        freshness = "تحذير: المصدر يصف البيانات بأنها قديمة."
-    else:
-        freshness = "حالة المصدر: غير معلّمة بأنها قديمة."
+        formatted_date = date_value.strftime(
+            "%Y-%m-%d %H:%M UTC"
+        )
+
+    except (ValueError, AttributeError):
+        formatted_date = str(timestamp)
+
+    freshness = (
+        "تحذير: البيانات قديمة حسب المصدر."
+        if data["is_stale"]
+        else "المصدر لم يعلّم البيانات بأنها قديمة."
+    )
 
     return (
         "XRU7 GOLD BOT\n"
-        "--------------------\n"
-        f"السعر: ${data['price']}\n"
+        "----------------------\n"
+        f"سعر الذهب: ${data['price']}\n"
         "الرمز: XAU/USD\n"
-        "الوحدة: أونصة ذهبية (Troy Ounce)\n"
+        f"الوحدة: {data['unit']}\n"
         f"وقت احتساب السعر: {formatted_date}\n"
-        "تأخير الخطة المجانية: 15 دقيقة\n"
+        f"التأخير المعلن: {data['delayed_minutes']} دقيقة\n"
         f"{freshness}\n\n"
-        "هذه بيانات متابعة تعليمية، "
-        "وليست توصية أو إشارة تداول."
+        "المصدر: GoldPrice API\n"
+        "الوضع: متابعة تعليمية فقط."
     )
 
 
+# ==============================
+# إرسال رسالة تيليجرام
+# ==============================
+
+def send_message(chat_id, message):
+
+    url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+
+    response = session.post(
+        url,
+        json={
+            "chat_id": chat_id,
+            "text": message
+        },
+        timeout=20
+    )
+
+    response.raise_for_status()
+
+
+# ==============================
+# تشغيل بوت تيليجرام
+# ==============================
+
 def telegram_bot():
+
     if not TOKEN:
-        print("TELEGRAM_BOT_TOKEN is missing")
+        logging.error("TELEGRAM_BOT_TOKEN is missing")
         return
 
     url = f"https://api.telegram.org/bot{TOKEN}/"
     offset = None
 
     while True:
+
         try:
-            response = requests.get(
+            response = session.get(
                 url + "getUpdates",
                 params={
                     "timeout": 30,
                     "offset": offset
                 },
-                timeout=35
+                timeout=40
             )
 
             response.raise_for_status()
-            data = response.json()
+            updates = response.json()
 
-            for update in data.get("result", []):
+            if not updates.get("ok"):
+                raise Exception("Telegram API returned an error")
+
+            for update in updates.get("result", []):
+
                 offset = update["update_id"] + 1
 
                 message = update.get("message", {})
                 chat_id = message.get("chat", {}).get("id")
-                command = message.get("text", "").strip()
 
-                if not chat_id:
+                command_text = message.get("text", "").strip()
+
+                if not chat_id or not command_text:
                     continue
 
-                command = command.split("@")[0].split()[0]
+                command_parts = command_text.split()
+                command = command_parts[0].split("@")[0].lower()
 
+                # /start
                 if command == "/start":
+
                     reply = (
                         "مرحبًا بك في XRU7 GOLD BOT\n\n"
-                        "متابعة تعليمية لأسعار الذهب.\n\n"
+                        "بوت متابعة تعليمية لأسعار الذهب.\n\n"
                         "/price - سعر الذهب\n"
                         "/status - حالة البوت\n"
-                        "/demo - تجربة اصطناعية\n"
                         "/help - المساعدة"
                     )
 
+                # /help
                 elif command == "/help":
+
                     reply = (
                         "أوامر XRU7 GOLD BOT:\n\n"
                         "/start - البداية\n"
-                        "/price - جلب سعر الذهب\n"
+                        "/price - سعر الذهب\n"
                         "/status - حالة النظام\n"
-                        "/demo - تجربة افتراضية\n\n"
-                        "البيانات المجانية متأخرة 15 دقيقة."
+                        "/help - المساعدة\n\n"
+                        "ملاحظة: بيانات الخطة المجانية قد تكون متأخرة."
                     )
 
+                # /status
                 elif command == "/status":
+
                     api_status = (
                         "مفتاح GoldPrice: موجود"
                         if GOLD_API_KEY
@@ -185,78 +283,49 @@ def telegram_bot():
                         "تنفيذ صفقات: غير متاح"
                     )
 
+                # /price
                 elif command == "/price":
+
                     try:
                         reply = format_price()
+
                     except requests.exceptions.Timeout:
-                        reply = "انتهت مهلة الاتصال بمصدر الأسعار. حاول لاحقًا."
+                        logging.exception("Gold API timeout")
+                        reply = "انتهت مهلة الاتصال بمصدر الأسعار."
+
+                    except requests.exceptions.HTTPError as error:
+                        logging.error("Gold API HTTP error: %s", error)
+                        reply = "رفض مصدر الأسعار الطلب. تحقق من المفتاح والصلاحيات."
+
                     except requests.exceptions.RequestException:
+                        logging.exception("Gold API connection error")
                         reply = "تعذر الاتصال بمصدر أسعار الذهب."
+
                     except Exception as error:
-                        print("Gold API error:", error)
-                        reply = "تعذر جلب السعر. تحقق من إعدادات API في Render."
-
-                elif command == "/demo":
-                    H = Decimal("2400")
-                    L = Decimal("2390")
-                    C = Decimal("2398")
-
-                    R = H - L
-                    BUY = C + R / Decimal(3)
-                    SELL = C - R / Decimal(3)
-
-                    breakout_close = Decimal("2402")
-
-                    if breakout_close > BUY:
-                        direction = "BUY (افتراضي)"
-                        entry = breakout_close
-                        tp = entry + R
-                        sl = entry - R / Decimal(2)
-
-                    elif breakout_close < SELL:
-                        direction = "SELL (افتراضي)"
-                        entry = breakout_close
-                        tp = entry - R
-                        sl = entry + R / Decimal(2)
-
-                    else:
-                        direction = None
-
-                    if direction:
-                        reply = (
-                            "XRU7 GOLD - DEMO\n"
-                            "------------------\n"
-                            "شمعة الإعداد: اصطناعية\n"
-                            f"BUY level: {BUY:.2f}\n"
-                            f"SELL level: {SELL:.2f}\n"
-                            f"الإشارة الافتراضية: {direction}\n"
-                            f"الإغلاق الافتراضي: {entry:.2f}\n"
-                            f"TP الافتراضي: {tp:.2f}\n"
-                            f"SL الافتراضي: {sl:.2f}\n\n"
-                            "هذه تجربة حسابية فقط، "
-                            "وليست إشارة تداول حقيقية."
-                        )
-                    else:
-                        reply = "لا يوجد اختراق في هذه التجربة."
+                        logging.error("Gold API error: %s", error)
+                        reply = "تعذر جلب السعر. راجع سجلات Render."
 
                 else:
-                    reply = "اكتب /start لعرض أوامر البوت."
 
-                requests.post(
-                    url + "sendMessage",
-                    json={
-                        "chat_id": chat_id,
-                        "text": reply
-                    },
-                    timeout=15
-                )
+                    reply = "اكتب /start لعرض الأوامر."
 
-        except Exception as error:
-            print("Telegram connection error:", error)
+                try:
+                    send_message(chat_id, reply)
+
+                except Exception:
+                    logging.exception("Telegram sendMessage failed")
+
+        except Exception:
+            logging.exception("Telegram polling error")
             time.sleep(5)
 
 
+# ==============================
+# تشغيل التطبيق
+# ==============================
+
 if __name__ == "__main__":
+
     threading.Thread(
         target=telegram_bot,
         daemon=True
